@@ -5,6 +5,15 @@ on:
 permissions:
   contents: write
 jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -15,13 +24,28 @@ jobs:
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
-      - name: Run unit tests and build release APK
-        run: gradle testDebugUnitTest assembleRelease
-      - run: cp app/build/outputs/apk/release/app-release.apk ReelSaver.apk
+      - name: Run unit tests, lint, and build release APK
+        run: gradle testDebugUnitTest lintDebug assembleRelease
+      - name: Package APK and SHA-256 checksum
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk ReelSaver.apk
+          sha256sum ReelSaver.apk > ReelSaver.apk.sha256
+          cat ReelSaver.apk.sha256
       - uses: actions/upload-artifact@v4
-        with: { name: ReelSaver-apk, path: ReelSaver.apk }
+        with:
+          name: ReelSaver-apk
+          path: |
+            ReelSaver.apk
+            ReelSaver.apk.sha256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-debug.html
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Reel Saver (latest)
-          files: ReelSaver.apk
+          files: |
+            ReelSaver.apk
+            ReelSaver.apk.sha256

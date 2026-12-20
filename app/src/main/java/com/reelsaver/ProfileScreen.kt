@@ -1,7 +1,11 @@
 package com.reelsaver
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -37,7 +41,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.reelsaver.ui.SuccessGreen
 import com.reelsaver.ui.SuccessGreenDark
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -74,8 +80,20 @@ fun LoginWebView(onLoggedIn: () -> Unit, onCancel: () -> Unit) {
                 WebView(ctx).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.userAgentString = ProfileApi.UA
                     webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): Boolean {
+                            val uri = request?.url ?: return true
+                            if (uri.scheme != "https") return true
+                            return !ReelParser.isAllowedWebViewHost(uri.host)
+                        }
+
                         override fun onPageFinished(view: WebView?, url: String?) {
                             runCatching { CookieManager.getInstance().flush() }
                             if (InstaSession.isLoggedIn()) onLoggedIn()
@@ -106,15 +124,40 @@ fun ProfileScreen(onSaved: () -> Unit = {}) {
     var selected by remember { mutableStateOf(setOf<Int>()) }
     var busy by remember { mutableStateOf(false) }
     var msg by remember { mutableStateOf("") }
+    var activeJob by remember { mutableStateOf<Job?>(null) }
+
+    fun fullLogout(context: Context) {
+        activeJob?.cancel()
+        InstaSession.logout()
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        runCatching {
+            WebView(context).apply {
+                clearCache(true)
+                clearHistory()
+                clearFormData()
+                destroy()
+            }
+        }
+        loggedIn = false
+        profile = null
+        items = emptyList()
+        highlights = emptyList()
+        selected = emptySet()
+        msg = ""
+    }
 
     fun task(block: suspend () -> Unit) {
-        scope.launch {
+        activeJob?.cancel()
+        activeJob = scope.launch {
             busy = true
             msg = ""
             try {
                 block()
+            } catch (_: CancellationException) {
+                // Cancelled by tab switch or logout
             } catch (e: Exception) {
-                msg = e.message ?: "Something went wrong"
+                msg = ReelParser.scrubSecrets(e.message ?: "Something went wrong")
+                Diagnostics.recordError(ctx, "Profiles: $msg")
                 if (msg.contains("log in again", ignoreCase = true)) {
                     loggedIn = false
                 }
@@ -250,15 +293,7 @@ fun ProfileScreen(onSaved: () -> Unit = {}) {
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold
                     )
-                    TextButton(onClick = {
-                        InstaSession.logout()
-                        loggedIn = false
-                        profile = null
-                        items = emptyList()
-                        highlights = emptyList()
-                        selected = emptySet()
-                        msg = ""
-                    }) {
+                    TextButton(onClick = { fullLogout(ctx) }) {
                         Text("Log out")
                     }
                 }

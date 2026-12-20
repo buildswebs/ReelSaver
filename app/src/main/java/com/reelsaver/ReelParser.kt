@@ -15,31 +15,100 @@ object ReelParser {
         RegexOption.IGNORE_CASE
     )
     private val SHARE_REGEX = Regex(
-        """(?:instagram\.com|instagr\.am)/share/(?:reel|reels|p|r|video/)?[A-Za-z0-9_-]+""",
+        """(?:instagram\.com|instagr\.am|ig\.me)/share/(?:reel|reels|p|r|video/)?[A-Za-z0-9_-]+""",
         RegexOption.IGNORE_CASE
     )
+
+    private val ALLOWED_MEDIA_HOST_SUFFIXES = listOf(
+        "cdninstagram.com",
+        "fbcdn.net",
+        "instagram.com",
+        "ig.me"
+    )
+
+    private val ALLOWED_WEBVIEW_HOSTS = setOf(
+        "instagram.com",
+        "www.instagram.com",
+        "m.instagram.com",
+        "l.instagram.com",
+        "facebook.com",
+        "www.facebook.com",
+        "m.facebook.com",
+        "accounts.google.com"
+    )
+
+    private const val MAX_INPUT_LENGTH = 4096
 
     private val TRACKING_PARAMS = setOf(
         "igsh", "igshid", "evlk", "fqnt", "utm_source", "utm_medium",
         "utm_campaign", "utm_term", "utm_content", "si", "fbclid", "img_index"
     )
 
-    /** Extracts the first HTTP(S) URL from arbitrary shared text (or returns trimmed input). */
+    /** Extracts the first HTTP(S) URL from arbitrary shared text (length-capped and trimmed). */
     fun extractUrl(text: String): String {
-        val raw = URL_REGEX.find(text)?.value ?: text.trim()
+        val capped = text.take(MAX_INPUT_LENGTH)
+        val raw = URL_REGEX.find(capped)?.value ?: capped.trim()
         return raw.trimEnd('.', ',', ')', ']', ';', '"', '\'')
     }
 
-    /** Returns true if the URL looks like a supported Instagram/instagr.am link. */
+    /** Returns true if the URL looks like a supported Instagram/instagr.am/ig.me link. */
     fun isInstagramUrl(link: String): Boolean {
-        val lower = link.lowercase()
-        return lower.contains("instagram.com") || lower.contains("instagr.am")
+        val host = extractHost(link) ?: return false
+        return host == "instagram.com" || host.endsWith(".instagram.com") ||
+            host == "instagr.am" || host.endsWith(".instagr.am") ||
+            host == "ig.me" || host.endsWith(".ig.me")
     }
 
     /** Returns true if the URL is a short/share link that needs HTTP redirect resolution first. */
     fun needsRedirectResolution(link: String): Boolean {
         val lower = link.lowercase()
-        return lower.contains("instagr.am/") || SHARE_REGEX.containsMatchIn(lower)
+        return lower.contains("instagr.am/") || lower.contains("ig.me/") || SHARE_REGEX.containsMatchIn(lower)
+    }
+
+    /** Extracts the lowercased hostname from an HTTP/HTTPS URL without Android Uri dependency. */
+    fun extractHost(url: String): String? {
+        val match = Regex("""^https?://([^/?#:]+)""", RegexOption.IGNORE_CASE).find(url.trim())
+        return match?.groupValues?.getOrNull(1)?.lowercase()
+    }
+
+    /**
+     * Strict allow-list for downloaded media URLs: HTTPS only and must belong to a
+     * known Instagram or Meta CDN domain.
+     */
+    fun isAllowedMediaUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("https://", ignoreCase = true)) return false
+        val host = extractHost(trimmed) ?: return false
+        return ALLOWED_MEDIA_HOST_SUFFIXES.any { suffix ->
+            host == suffix || host.endsWith(".$suffix")
+        }
+    }
+
+    /** Strict allow-list for the Profiles login WebView navigation. */
+    fun isAllowedWebViewHost(host: String?): Boolean {
+        val normalized = host?.lowercase()?.trim() ?: return false
+        return normalized in ALLOWED_WEBVIEW_HOSTS ||
+            normalized.endsWith(".instagram.com") ||
+            normalized.endsWith(".facebook.com")
+    }
+
+    /** Sanitizes dynamic text (username, shortcode) before placing it into a MediaStore file name. */
+    fun sanitizeFileName(raw: String, maxLen: Int = 50): String {
+        val cleaned = raw
+            .replace("..", "")
+            .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+            .trim('_', '.', '-')
+            .take(maxLen)
+        return cleaned.ifBlank { "media" }
+    }
+
+    /** Redacts session cookies, tokens, and long signed query strings from diagnostic text. */
+    fun scrubSecrets(raw: String): String {
+        return raw
+            .replace(Regex("""(sessionid|csrftoken|ds_user_id|mid|ig_did|rur|shbid|shbts)=[^;\s&]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
+            .replace(Regex("""(Bearer\s+)[A-Za-z0-9._-]+""", RegexOption.IGNORE_CASE), "$1[REDACTED]")
+            .replace(Regex("""([?&](?:sig|oh|oe|token|access_token)=)[^&\s]+""", RegexOption.IGNORE_CASE), "$1[REDACTED]")
+            .take(2000)
     }
 
     /** Extracts the post/reel shortcode from standard Instagram URLs. */

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.format.DateUtils
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Diagnostics.installCrashHandler(this)
         NotificationHelper.ensureChannel(this)
         handleIntent(intent)
         setContent {
@@ -77,6 +79,13 @@ class MainActivity : ComponentActivity() {
                     onThemeModeChange = { mode ->
                         themeMode = mode
                         AppStorage.setThemeMode(this, mode)
+                    },
+                    onSecureFlagChange = { secure ->
+                        if (secure) {
+                            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        } else {
+                            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        }
                     }
                 )
             }
@@ -100,11 +109,17 @@ private fun ReelSaverApp(
     sharedText: String,
     onSharedConsumed: () -> Unit,
     themeMode: ThemeMode,
-    onThemeModeChange: (ThemeMode) -> Unit
+    onThemeModeChange: (ThemeMode) -> Unit,
+    onSecureFlagChange: (Boolean) -> Unit
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var pendingLink by remember { mutableStateOf("") }
+
+    // Protect Profiles tab from appearing in recent-apps thumbnails
+    LaunchedEffect(tab) {
+        onSecureFlagChange(tab == 1)
+    }
 
     LaunchedEffect(sharedText) {
         if (sharedText.isNotBlank()) {
@@ -374,11 +389,13 @@ private fun HomeScreen(
                 statusText = "Cancelled."
             } catch (fe: FetchException) {
                 errorMessage = fe.userMessage
-                errorDetails = fe.details
+                errorDetails = ReelParser.scrubSecrets(fe.details)
+                Diagnostics.recordError(ctx, "${fe.userMessage} ${errorDetails}")
                 statusText = ""
             } catch (e: Exception) {
                 errorMessage = e.message ?: "Something went wrong."
-                errorDetails = "[Error: ${e.javaClass.simpleName}: ${e.message}]"
+                errorDetails = ReelParser.scrubSecrets("[Error: ${e.javaClass.simpleName}: ${e.message}]")
+                Diagnostics.recordError(ctx, errorDetails)
                 statusText = ""
             } finally {
                 if (!handedOffToSave || pendingQualityItems != null) {
@@ -837,10 +854,29 @@ private fun HistoryScreen(
 private fun DownloadsScreen(refreshTick: Int) {
     val ctx = LocalContext.current
     var items by remember { mutableStateOf<List<DownloadedItem>>(emptyList()) }
+    var pendingDelete by remember { mutableStateOf<DownloadedItem?>(null) }
     var tick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(refreshTick, tick) {
         items = withContext(Dispatchers.IO) { ReelDownloader.list(ctx) }
+    }
+
+    pendingDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete file?") },
+            text = { Text("This will permanently remove \"${item.name}\" from your device.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    runCatching { ctx.contentResolver.delete(item.uri, null, null) }
+                    pendingDelete = null
+                    tick++
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
+        )
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -932,10 +968,7 @@ private fun DownloadsScreen(refreshTick: Int) {
                                     fontSize = 13.sp
                                 )
                             }
-                            IconButton(onClick = {
-                                runCatching { ctx.contentResolver.delete(item.uri, null, null) }
-                                tick++
-                            }) {
+                            IconButton(onClick = { pendingDelete = item }) {
                                 Icon(
                                     Icons.Filled.Delete,
                                     contentDescription = "Delete",
@@ -1088,6 +1121,52 @@ private fun SettingsScreen(
             }
         }
 
+        // Diagnostics Card
+        OutlinedCard(
+            modifier = Modifier.fillMaxWidth(),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        ) {
+            val clipboard = LocalClipboardManager.current
+            var diagTick by remember { mutableIntStateOf(0) }
+            val report = remember(diagTick) { Diagnostics.buildReport(ctx) }
+            Column(Modifier.padding(16.dp)) {
+                Text("Diagnostics", fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Stored locally only. Cookies and tokens are automatically redacted.",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = report,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 8,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        clipboard.setText(AnnotatedString(report))
+                        Toast.makeText(ctx, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy error details", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        Diagnostics.clearAll(ctx)
+                        diagTick++
+                        Toast.makeText(ctx, "Diagnostics cleared", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Clear", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
         // About Card
         OutlinedCard(
             modifier = Modifier.fillMaxWidth(),
@@ -1103,7 +1182,7 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 Text("About", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Reel Saver v2.3.0",
+                    "Reel Saver v2.4.0",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

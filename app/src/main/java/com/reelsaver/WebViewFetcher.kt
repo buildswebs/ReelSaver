@@ -125,6 +125,8 @@ object WebViewFetcher {
                         visibility = View.GONE
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
                         settings.mediaPlaybackRequiresUserGesture = true
                         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         settings.loadsImagesAutomatically = false

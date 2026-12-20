@@ -49,10 +49,12 @@ object ReelDownloader {
     private fun csrfTokenFor(host: String = "www.instagram.com"): String? =
         cookieStore[host]?.firstOrNull { it.name == "csrftoken" }?.value
 
+    private const val MAX_RESPONSE_BYTES = 8L * 1024L * 1024L // 8 MB cap for JSON/HTML fetches
+
     private val client = OkHttpClient.Builder()
         .cookieJar(cookieJar)
         .followRedirects(true)
-        .followSslRedirects(true)
+        .followSslRedirects(false)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .build()
@@ -61,7 +63,21 @@ object ReelDownloader {
     fun extractUrl(text: String): String = ReelParser.extractUrl(text)
 
     private fun call(req: Request): Pair<Int, String> =
-        client.newCall(req).execute().use { it.code to (it.body?.string() ?: "") }
+        client.newCall(req).execute().use { resp ->
+            val len = resp.body?.contentLength() ?: -1L
+            if (len > MAX_RESPONSE_BYTES) error("Response too large")
+            val text = resp.body?.byteStream()?.bufferedReader()?.use { reader ->
+                val buf = CharArray(8192)
+                val sb = StringBuilder()
+                while (sb.length < MAX_RESPONSE_BYTES) {
+                    val read = reader.read(buf)
+                    if (read == -1) break
+                    sb.append(buf, 0, read)
+                }
+                sb.toString()
+            }.orEmpty()
+            resp.code to text
+        }
 
     /** Follows redirects for /share/ and instagr.am links to uncover the canonical URL & shortcode. */
     private fun resolveLink(rawLink: String): String {
@@ -293,13 +309,17 @@ object ReelDownloader {
         onProgress: (Float) -> Unit = {}
     ): Uri {
         val targetUrl = m.urlFor(quality)
+        if (!ReelParser.isAllowedMediaUrl(targetUrl)) {
+            error("Blocked untrusted media URL")
+        }
+        val safeCode = ReelParser.sanitizeFileName(code, 40)
         val ext = if (m.isVideo) "mp4" else if (targetUrl.substringBefore('?').endsWith(".png", true)) "png" else "jpg"
         val mime = when (ext) {
             "mp4" -> "video/mp4"
             "png" -> "image/png"
             else -> "image/jpeg"
         }
-        val name = "${if (m.isVideo) "reel" else "photo"}_${code}_${index + 1}_${System.currentTimeMillis() % 100000}.$ext"
+        val name = "${if (m.isVideo) "reel" else "photo"}_${safeCode}_${index + 1}_${System.currentTimeMillis() % 100000}.$ext"
         val collection = if (m.isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val dir = (if (m.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/" + FOLDER
 
@@ -385,8 +405,12 @@ object ReelDownloader {
     ): Uri {
         if (!m.isVideo) error("This post is a photo and has no audio track.")
         val targetUrl = m.urlFor(quality)
-        val tmpVideo = File(ctx.cacheDir, "audio_src_${code}_${System.currentTimeMillis()}.mp4")
-        val tmpAudio = File(ctx.cacheDir, "audio_out_${code}_${System.currentTimeMillis()}.m4a")
+        if (!ReelParser.isAllowedMediaUrl(targetUrl)) {
+            error("Blocked untrusted media URL")
+        }
+        val safeCode = ReelParser.sanitizeFileName(code, 40)
+        val tmpVideo = File(ctx.cacheDir, "audio_src_${safeCode}_${System.currentTimeMillis()}.mp4")
+        val tmpAudio = File(ctx.cacheDir, "audio_out_${safeCode}_${System.currentTimeMillis()}.m4a")
         val resolver = ctx.contentResolver
         var savedUri: Uri? = null
 
@@ -430,7 +454,7 @@ object ReelDownloader {
             onProgress(0.95f)
 
             // 3. Save M4A into Music/ReelSaver via MediaStore
-            val name = "audio_${code}_${System.currentTimeMillis() % 100000}.m4a"
+            val name = "audio_${safeCode}_${System.currentTimeMillis() % 100000}.m4a"
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "audio/mp4")

@@ -148,4 +148,46 @@ class ReelParserTest {
         val html = """<meta property="og:description" content="1,234 likes, 56 comments - user on Jan 1, 2026: &quot;Hello world #kotlin&quot;." />"""
         assertEquals("Hello world #kotlin", ReelParser.parsePageCaption(html))
     }
+
+    @Test
+    fun isAllowedMediaUrl_onlyAllowsHttpsMetaCdn() {
+        assertTrue(ReelParser.isAllowedMediaUrl("https://scontent.cdninstagram.com/v/reel.mp4"))
+        assertTrue(ReelParser.isAllowedMediaUrl("https://instagram.fdel1-1.fna.fbcdn.net/v/video.mp4"))
+        assertFalse(ReelParser.isAllowedMediaUrl("http://scontent.cdninstagram.com/v/reel.mp4"))
+        assertFalse(ReelParser.isAllowedMediaUrl("https://evil.example.com/reel.mp4"))
+        assertFalse(ReelParser.isAllowedMediaUrl("https://cdninstagram.com.evil.com/reel.mp4"))
+    }
+
+    @Test
+    fun isAllowedWebViewHost_blocksExternalDomains() {
+        assertTrue(ReelParser.isAllowedWebViewHost("www.instagram.com"))
+        assertTrue(ReelParser.isAllowedWebViewHost("accounts.google.com"))
+        assertTrue(ReelParser.isAllowedWebViewHost("m.facebook.com"))
+        assertFalse(ReelParser.isAllowedWebViewHost("evil.com"))
+        assertFalse(ReelParser.isAllowedWebViewHost("instagram.com.evil.com"))
+        assertFalse(ReelParser.isAllowedWebViewHost(null))
+    }
+
+    @Test
+    fun sanitizeFileName_removesTraversalAndSpecialChars() {
+        assertEquals("user_name_1", ReelParser.sanitizeFileName("../user/name:1"))
+        assertEquals("media", ReelParser.sanitizeFileName("../../"))
+        assertTrue(ReelParser.sanitizeFileName("a".repeat(100), 40).length <= 40)
+    }
+
+    @Test
+    fun scrubSecrets_redactsCookiesAndTokens() {
+        val raw = "Cookie: sessionid=abc123; csrftoken=xyz789; Bearer my.secret.jwt https://x.com?sig=999"
+        val scrubbed = ReelParser.scrubSecrets(raw)
+        assertFalse(scrubbed.contains("abc123"))
+        assertFalse(scrubbed.contains("xyz789"))
+        assertFalse(scrubbed.contains("my.secret.jwt"))
+        assertFalse(scrubbed.contains("sig=999"))
+    }
+
+    @Test
+    fun extractUrl_capsHugeInput() {
+        val huge = "x".repeat(10_000)
+        assertTrue(ReelParser.extractUrl(huge).length <= 4096)
+    }
 }

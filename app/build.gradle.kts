@@ -11,8 +11,8 @@ android {
         applicationId = "com.reelsaver"
         minSdk = 29
         targetSdk = 34
-        versionCode = 5
-        versionName = "2.3.0"
+        versionCode = 6
+        versionName = "2.4.0"
         resourceConfigurations += listOf("en")
     }
 
@@ -35,6 +35,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     composeOptions {
