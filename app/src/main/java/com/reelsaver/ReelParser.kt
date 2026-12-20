@@ -292,4 +292,94 @@ object ReelParser {
     fun extractLsdToken(html: String): String? =
         Regex("\"LSD\"\\s*,\\s*\\[\\]\\s*,\\s*\\{\\s*\"token\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
             ?: Regex("\"lsd\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+
+    /** Decodes common HTML entities and strips tags for clean captions. */
+    fun cleanHtmlText(raw: String): String {
+        val withNewlines = raw
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<[^>]+>"), "")
+        return withNewlines
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#x27;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&nbsp;", " ")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
+    /** Extracts caption text (including hashtags) from a GraphQL or REST media node. */
+    fun extractCaptionFromNode(n: JSONObject): String {
+        // GraphQL format: edge_media_to_caption.edges[0].node.text
+        val edges = n.optJSONObject("edge_media_to_caption")?.optJSONArray("edges")
+        if (edges != null && edges.length() > 0) {
+            val text = edges.optJSONObject(0)?.optJSONObject("node")?.str("text").orEmpty()
+            if (text.isNotBlank()) return text
+        }
+        // REST / web_info format: caption.text
+        val captionObj = n.optJSONObject("caption")
+        if (captionObj != null) {
+            val text = captionObj.str("text")
+            if (text.isNotBlank()) return text
+        }
+        // Fallback plain string caption
+        return n.str("caption")
+    }
+
+    /** Extracts caption from a GraphQL JSON response body. */
+    fun parseGraphqlCaption(rawBody: String): String {
+        return runCatching {
+            val cleaned = rawBody.trim().removePrefix("for (;;);").trim()
+            val data = JSONObject(cleaned).optJSONObject("data") ?: return ""
+            val node = data.optJSONObject("xdt_shortcode_media")
+                ?: data.optJSONObject("shortcode_media")
+                ?: return ""
+            extractCaptionFromNode(node)
+        }.getOrDefault("")
+    }
+
+    /** Extracts caption from an Instagram embed HTML page. */
+    fun parseEmbedCaption(html: String): String {
+        // 1. contextJSON blob
+        Regex("\"contextJSON\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(html)?.let { m ->
+            runCatching {
+                val decoded = JSONTokener("\"" + m.groupValues[1] + "\"").nextValue() as String
+                val json = JSONObject(decoded)
+                val node = json.optJSONObject("gql_data")?.optJSONObject("shortcode_media")
+                    ?: json.optJSONObject("gql_data")?.optJSONObject("xdt_shortcode_media")
+                    ?: json.optJSONObject("shortcode_media")
+                if (node != null) {
+                    val c = extractCaptionFromNode(node)
+                    if (c.isNotBlank()) return c
+                }
+            }
+        }
+        // 2. Embed caption div: <div class="Caption">...</div>
+        Regex("class=\"Caption\"[^>]*>(.*?)</div>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+            .find(html)?.groupValues?.getOrNull(1)?.let { raw ->
+                val cleaned = cleanHtmlText(raw)
+                if (cleaned.isNotBlank()) return cleaned
+            }
+        return ""
+    }
+
+    /** Extracts caption from standard page HTML meta tags (`og:description`). */
+    fun parsePageCaption(html: String): String {
+        val raw = Regex(
+            "<meta[^>]+(?:property|name)=[\"']og:description[\"'][^>]+content=[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)
+            ?: Regex(
+                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']og:description[\"']",
+                RegexOption.IGNORE_CASE
+            ).find(html)?.groupValues?.getOrNull(1)
+            ?: return ""
+
+        val decoded = cleanHtmlText(raw)
+        // Strip Instagram's typical prefix: '1,234 likes, 56 comments - user on Jan 1, 2026: "actual caption"'
+        val quoted = Regex(":\\s*\"(.*)\"\\s*\\.?$", RegexOption.DOT_MATCHES_ALL).find(decoded)?.groupValues?.getOrNull(1)
+        return (quoted ?: decoded).trim()
+    }
 }

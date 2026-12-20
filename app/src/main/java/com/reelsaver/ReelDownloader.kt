@@ -3,6 +3,10 @@ package com.reelsaver
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
@@ -13,7 +17,9 @@ import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -98,7 +104,7 @@ object ReelDownloader {
     }
 
     // Method A: Instagram web GraphQL query (tries multiple known doc_ids with primed cookies)
-    private fun viaGraphql(code: String): List<Media> {
+    private fun viaGraphql(code: String): Pair<List<Media>, String> {
         val (lsd, csrf) = primeSession(code)
         val docIds = listOf("8845758582119845", "10015901848480474")
         var lastError = "no post data"
@@ -149,14 +155,16 @@ object ReelDownloader {
                 continue
             }
             val parsed = runCatching { ReelParser.parseGraphqlResponse(t) }.getOrNull()
-            if (!parsed.isNullOrEmpty()) return parsed
+            if (!parsed.isNullOrEmpty()) {
+                return parsed to ReelParser.parseGraphqlCaption(t)
+            }
             lastError = "no post data"
         }
         error(lastError)
     }
 
     // Method B: Public embed page variants (/p/.../embed/captioned/, /reel/.../embed/, /p/.../embed/)
-    private fun viaEmbed(code: String): List<Media> {
+    private fun viaEmbed(code: String): Pair<List<Media>, String> {
         val urls = listOf(
             "https://www.instagram.com/p/$code/embed/captioned/",
             "https://www.instagram.com/reel/$code/embed/",
@@ -180,14 +188,16 @@ object ReelDownloader {
                 continue
             }
             val parsed = ReelParser.parseEmbedHtml(html)
-            if (parsed.isNotEmpty()) return parsed
+            if (parsed.isNotEmpty()) {
+                return parsed to ReelParser.parseEmbedCaption(html)
+            }
             lastError = "no media in page"
         }
         error(lastError)
     }
 
     // Method C: Standard web page meta tags and embedded script JSON
-    private fun viaPage(code: String): List<Media> {
+    private fun viaPage(code: String): Pair<List<Media>, String> {
         val urls = listOf(
             "https://www.instagram.com/reel/$code/",
             "https://www.instagram.com/p/$code/"
@@ -207,7 +217,9 @@ object ReelDownloader {
                 continue
             }
             val parsed = ReelParser.parsePageHtml(html)
-            if (parsed.isNotEmpty()) return parsed
+            if (parsed.isNotEmpty()) {
+                return parsed to ReelParser.parsePageCaption(html)
+            }
             lastError = if (html.contains("login", ignoreCase = true)) "login wall" else "no media tags"
         }
         error(lastError)
@@ -237,15 +249,15 @@ object ReelDownloader {
         val problems = mutableListOf<String>()
 
         // HTTP Methods A, B, C
-        val httpMethods = listOf<Pair<String, (String) -> List<Media>>>(
+        val httpMethods = listOf<Pair<String, (String) -> Pair<List<Media>, String>>>(
             "A" to ::viaGraphql,
             "B" to ::viaEmbed,
             "C" to ::viaPage
         )
         for ((name, fn) in httpMethods) {
             try {
-                val r = fn(code)
-                if (r.isNotEmpty()) return FetchResult(code, r, name)
+                val (items, caption) = fn(code)
+                if (items.isNotEmpty()) return FetchResult(code, items, name, caption)
                 problems += "$name: empty"
             } catch (e: Exception) {
                 problems += "$name: ${e.message ?: e.javaClass.simpleName}"
@@ -254,8 +266,8 @@ object ReelDownloader {
 
         // Method D: Hidden WebView fallback
         try {
-            val webItems = WebViewFetcher.fetch(ctx, code)
-            if (webItems.isNotEmpty()) return FetchResult(code, webItems, "D")
+            val (webItems, webCaption) = WebViewFetcher.fetch(ctx, code)
+            if (webItems.isNotEmpty()) return FetchResult(code, webItems, "D", webCaption)
             problems += "D: no media via WebView"
         } catch (e: Exception) {
             problems += "D: ${e.message ?: e.javaClass.simpleName}"
@@ -358,7 +370,149 @@ object ReelDownloader {
         throw (lastError ?: IOException("Download failed"))
     }
 
-    /** Lists all photos/videos saved in Movies/ReelSaver and Pictures/ReelSaver. */
+    /**
+     * Downloads a video to a temp file, losslessly extracts its AAC audio track into an M4A file
+     * using Android's built-in MediaExtractor + MediaMuxer (no extra deps), and saves it to
+     * Music/ReelSaver via MediaStore.
+     */
+    fun saveAudio(
+        ctx: Context,
+        m: Media,
+        code: String,
+        quality: VideoQuality = VideoQuality.LOW,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Float) -> Unit = {}
+    ): Uri {
+        if (!m.isVideo) error("This post is a photo and has no audio track.")
+        val targetUrl = m.urlFor(quality)
+        val tmpVideo = File(ctx.cacheDir, "audio_src_${code}_${System.currentTimeMillis()}.mp4")
+        val tmpAudio = File(ctx.cacheDir, "audio_out_${code}_${System.currentTimeMillis()}.m4a")
+        val resolver = ctx.contentResolver
+        var savedUri: Uri? = null
+
+        try {
+            // 1. Download video to temp file (0% -> 85%)
+            val req = Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", UA_DESKTOP)
+                .header("Referer", "https://www.instagram.com/")
+                .build()
+            client.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) error("Download failed (HTTP ${r.code})")
+                val body = r.body ?: error("Empty response body")
+                val total = body.contentLength()
+                var downloaded = 0L
+                val buf = ByteArray(32 * 1024)
+                tmpVideo.outputStream().use { out ->
+                    body.byteStream().use { input ->
+                        while (true) {
+                            if (isCancelled()) throw IOException("Download cancelled")
+                            val read = input.read(buf)
+                            if (read == -1) break
+                            out.write(buf, 0, read)
+                            downloaded += read
+                            if (total > 0) {
+                                onProgress(((downloaded.toFloat() / total.toFloat()) * 0.85f).coerceIn(0f, 0.85f))
+                            } else {
+                                onProgress(-1f)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isCancelled()) throw IOException("Download cancelled")
+            onProgress(0.88f)
+
+            // 2. Remux audio track into M4A container (88% -> 95%)
+            extractAudioTrack(tmpVideo, tmpAudio, isCancelled)
+            if (isCancelled()) throw IOException("Download cancelled")
+            onProgress(0.95f)
+
+            // 3. Save M4A into Music/ReelSaver via MediaStore
+            val name = "audio_${code}_${System.currentTimeMillis() % 100000}.m4a"
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "audio/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/$FOLDER")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Couldn't create audio file in Music folder")
+            savedUri = uri
+            resolver.openOutputStream(uri)?.use { out ->
+                tmpAudio.inputStream().use { input -> input.copyTo(out, 32 * 1024) }
+            } ?: error("Couldn't open output stream for audio")
+
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            onProgress(1f)
+            return uri
+        } catch (e: Exception) {
+            savedUri?.let { runCatching { resolver.delete(it, null, null) } }
+            throw e
+        } finally {
+            runCatching { tmpVideo.delete() }
+            runCatching { tmpAudio.delete() }
+        }
+    }
+
+    private fun extractAudioTrack(inputFile: File, outputFile: File, isCancelled: () -> Boolean) {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(inputFile.absolutePath)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) {
+                error("This video doesn't have an audio track.")
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxTrack = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val maxSize = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceAtLeast(64 * 1024)
+            } else {
+                256 * 1024
+            }
+            val buffer = ByteBuffer.allocate(maxSize)
+            val info = MediaCodec.BufferInfo()
+
+            while (true) {
+                if (isCancelled()) throw IOException("Download cancelled")
+                info.offset = 0
+                info.size = extractor.readSampleData(buffer, 0)
+                if (info.size < 0) break
+                info.presentationTimeUs = extractor.sampleTime
+                info.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
+                muxer.writeSampleData(muxTrack, buffer, info)
+                extractor.advance()
+            }
+            muxer.stop()
+        } finally {
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    /** Lists all photos, videos, and extracted audio saved in ReelSaver folders. */
     fun list(ctx: Context): List<DownloadedItem> {
         val out = mutableListOf<DownloadedItem>()
         val cols = arrayOf(
@@ -368,10 +522,11 @@ object ReelDownloader {
             MediaStore.MediaColumns.DATE_ADDED
         )
         val sources = listOf(
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to true,
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to false
+            Triple(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, false),
+            Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, false),
+            Triple(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, false, true)
         )
-        for ((base, video) in sources) {
+        for ((base, video, audio) in sources) {
             runCatching {
                 ctx.contentResolver.query(
                     base,
@@ -386,7 +541,8 @@ object ReelDownloader {
                             name = c.getString(1) ?: "media",
                             sizeMb = c.getLong(2) / 1048576.0,
                             date = c.getLong(3) * 1000L,
-                            isVideo = video
+                            isVideo = video,
+                            isAudio = audio
                         )
                     }
                 }

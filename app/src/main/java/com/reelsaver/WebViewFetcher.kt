@@ -29,7 +29,7 @@ object WebViewFetcher {
 
     private val EXTRACT_JS = """
         (function() {
-            var result = { videos: [], images: [], thumb: '', json: '' };
+            var result = { videos: [], images: [], thumb: '', caption: '' };
             try {
                 var vids = document.querySelectorAll('video');
                 for (var i = 0; i < vids.length; i++) {
@@ -45,6 +45,13 @@ object WebViewFetcher {
                 if (ogv && ogv.content && ogv.content.indexOf('http') === 0) result.videos.push(ogv.content);
                 var ogi = document.querySelector('meta[property="og:image"]');
                 if (ogi && ogi.content && ogi.content.indexOf('http') === 0 && !result.thumb) result.thumb = ogi.content;
+
+                var capEl = document.querySelector('.Caption');
+                if (capEl && capEl.innerText) result.caption = capEl.innerText.trim();
+                if (!result.caption) {
+                    var ogd = document.querySelector('meta[property="og:description"]');
+                    if (ogd && ogd.content) result.caption = ogd.content.trim();
+                }
 
                 var embedImgs = document.querySelectorAll('img.EmbeddedMediaImage, article img');
                 for (var k = 0; k < embedImgs.length; k++) {
@@ -65,7 +72,7 @@ object WebViewFetcher {
     """.trimIndent()
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun fetch(ctx: Context, code: String): List<Media> =
+    suspend fun fetch(ctx: Context, code: String): Pair<List<Media>, String> =
         suspendCancellableCoroutine { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
             val done = AtomicBoolean(false)
@@ -92,10 +99,10 @@ object WebViewFetcher {
                 }
             }
 
-            fun finish(items: List<Media>) {
+            fun finish(items: List<Media>, caption: String = "") {
                 if (done.compareAndSet(false, true)) {
                     cleanup()
-                    if (cont.isActive) cont.resume(items)
+                    if (cont.isActive) cont.resume(items to caption)
                 }
             }
 
@@ -131,10 +138,10 @@ object WebViewFetcher {
                         val intercepted = capturedVideos.distinct().filter { it.startsWith("http") }
                         wv.evaluateJavascript(EXTRACT_JS) { raw ->
                             if (done.get()) return@evaluateJavascript
-                            val parsed = parseJsResult(raw, intercepted)
+                            val (parsed, caption) = parseJsResult(raw, intercepted)
                             if (parsed.isNotEmpty()) {
                                 mainHandler.removeCallbacks(timeoutRunnable)
-                                finish(parsed)
+                                finish(parsed, caption)
                                 return@evaluateJavascript
                             }
                             if (attempt < 5) {
@@ -187,10 +194,11 @@ object WebViewFetcher {
         return isMetaCdn && isMp4
     }
 
-    private fun parseJsResult(raw: String?, interceptedVideos: List<String>): List<Media> {
+    private fun parseJsResult(raw: String?, interceptedVideos: List<String>): Pair<List<Media>, String> {
         val videos = mutableListOf<String>()
         val images = mutableListOf<String>()
         var thumb = ""
+        var caption = ""
 
         videos += interceptedVideos
 
@@ -201,6 +209,7 @@ object WebViewFetcher {
                 } else raw
                 val obj = JSONObject(unwrapped)
                 thumb = ReelParser.cleanMediaUrl(obj.optString("thumb", ""))
+                caption = obj.optString("caption", "").trim()
                 obj.optJSONArray("videos")?.let { arr ->
                     for (i in 0 until arr.length()) {
                         val u = ReelParser.cleanMediaUrl(arr.optString(i, ""))
@@ -218,12 +227,12 @@ object WebViewFetcher {
 
         val cleanVideos = videos.distinct().filter { it.startsWith("http") && !it.endsWith(".jpg") }
         if (cleanVideos.isNotEmpty()) {
-            return listOf(Media(cleanVideos.first(), true, thumb))
+            return listOf(Media(cleanVideos.first(), true, thumb)) to caption
         }
         val cleanImages = images.distinct().filter { it.startsWith("http") }
         if (cleanImages.isNotEmpty()) {
-            return cleanImages.map { Media(it, false, it) }
+            return cleanImages.map { Media(it, false, it) } to caption
         }
-        return emptyList()
+        return emptyList<Media>() to caption
     }
 }

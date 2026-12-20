@@ -31,13 +31,14 @@ data class Media(
     }
 }
 
-/** An item already saved in the device Gallery (MediaStore). */
+/** An item already saved in the device Gallery / Music (MediaStore). */
 data class DownloadedItem(
     val uri: Uri,
     val name: String,
     val sizeMb: Double,
     val date: Long,
-    val isVideo: Boolean
+    val isVideo: Boolean,
+    val isAudio: Boolean = false
 )
 
 /** A record of a download attempt stored locally in History. */
@@ -72,5 +73,6 @@ class FetchException(
 data class FetchResult(
     val shortcode: String,
     val items: List<Media>,
-    val sourceMethod: String
+    val sourceMethod: String,
+    val caption: String = ""
 )

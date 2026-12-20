@@ -19,6 +19,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -188,11 +189,13 @@ private fun HomeScreen(
     val scope = rememberCoroutineScope()
 
     var link by rememberSaveable { mutableStateOf("") }
+    var audioOnly by rememberSaveable { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
     var isSuccess by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf("") }
     var errorDetails by remember { mutableStateOf("") }
+    var lastCaption by rememberSaveable { mutableStateOf("") }
     var progress by remember { mutableFloatStateOf(-1f) }
     var currentJob by remember { mutableStateOf<Job?>(null) }
     val cancelFlag = remember { AtomicBoolean(false) }
@@ -232,48 +235,76 @@ private fun HomeScreen(
             progress = -1f
             try {
                 var firstUri: Uri? = null
-                items.forEachIndexed { idx, media ->
-                    statusText = "Downloading ${idx + 1} of ${items.size}…"
-                    val uri = withContext(Dispatchers.IO) {
-                        ReelDownloader.save(
+                if (audioOnly) {
+                    val videoItem = items.firstOrNull { it.isVideo }
+                        ?: error("This post is a photo and has no audio track.")
+                    statusText = "Extracting audio…"
+                    firstUri = withContext(Dispatchers.IO) {
+                        ReelDownloader.saveAudio(
                             ctx = ctx,
-                            m = media,
+                            m = videoItem,
                             code = code,
-                            index = idx,
                             quality = quality,
                             isCancelled = { cancelFlag.get() },
-                            onProgress = { p ->
-                                if (p >= 0f) {
-                                    val overall = (idx + p) / items.size.toFloat()
-                                    progress = overall.coerceIn(0f, 1f)
-                                } else {
-                                    progress = -1f
-                                }
-                            }
+                            onProgress = { p -> progress = p }
                         )
                     }
-                    if (firstUri == null) firstUri = uri
-                }
-
-                val mediaType = when {
-                    items.size > 1 -> "Carousel"
-                    items.firstOrNull()?.isVideo == true -> "Reel / Video"
-                    else -> "Photo"
-                }
-                withContext(Dispatchers.IO) {
-                    AppStorage.addHistory(ctx, sourceUrl, code, mediaType, items.size)
-                }
-                NotificationHelper.notifyComplete(
-                    ctx = ctx,
-                    count = items.size,
-                    firstUri = firstUri,
-                    isVideo = items.firstOrNull()?.isVideo == true
-                )
-                isSuccess = true
-                statusText = if (items.size == 1) {
-                    "Saved to your Gallery"
+                    withContext(Dispatchers.IO) {
+                        AppStorage.addHistory(ctx, sourceUrl, code, "Audio (M4A)", 1)
+                    }
+                    NotificationHelper.notifyComplete(
+                        ctx = ctx,
+                        count = 1,
+                        firstUri = firstUri,
+                        isVideo = false,
+                        isAudio = true
+                    )
+                    isSuccess = true
+                    statusText = "Audio saved to Music/${ReelDownloader.FOLDER}"
                 } else {
-                    "Saved ${items.size} items to your Gallery"
+                    items.forEachIndexed { idx, media ->
+                        statusText = "Downloading ${idx + 1} of ${items.size}…"
+                        val uri = withContext(Dispatchers.IO) {
+                            ReelDownloader.save(
+                                ctx = ctx,
+                                m = media,
+                                code = code,
+                                index = idx,
+                                quality = quality,
+                                isCancelled = { cancelFlag.get() },
+                                onProgress = { p ->
+                                    if (p >= 0f) {
+                                        val overall = (idx + p) / items.size.toFloat()
+                                        progress = overall.coerceIn(0f, 1f)
+                                    } else {
+                                        progress = -1f
+                                    }
+                                }
+                            )
+                        }
+                        if (firstUri == null) firstUri = uri
+                    }
+
+                    val mediaType = when {
+                        items.size > 1 -> "Carousel"
+                        items.firstOrNull()?.isVideo == true -> "Reel / Video"
+                        else -> "Photo"
+                    }
+                    withContext(Dispatchers.IO) {
+                        AppStorage.addHistory(ctx, sourceUrl, code, mediaType, items.size)
+                    }
+                    NotificationHelper.notifyComplete(
+                        ctx = ctx,
+                        count = items.size,
+                        firstUri = firstUri,
+                        isVideo = items.firstOrNull()?.isVideo == true
+                    )
+                    isSuccess = true
+                    statusText = if (items.size == 1) {
+                        "Saved to your Gallery"
+                    } else {
+                        "Saved ${items.size} items to your Gallery"
+                    }
                 }
                 progress = 1f
                 link = ""
@@ -298,7 +329,7 @@ private fun HomeScreen(
     }
 
     fun handleSelectedItems(items: List<Media>, code: String, sourceUrl: String) {
-        val hasMultipleQualities = items.any { it.options.size > 1 }
+        val hasMultipleQualities = !audioOnly && items.any { it.options.size > 1 }
         if (hasMultipleQualities) {
             pendingCode = code
             pendingSourceUrl = sourceUrl
@@ -318,12 +349,16 @@ private fun HomeScreen(
             isSuccess = false
             errorMessage = ""
             errorDetails = ""
+            lastCaption = ""
             progress = -1f
             statusText = "Finding media…"
             var handedOffToSave = false
             try {
                 val result = withContext(Dispatchers.IO) { ReelDownloader.fetch(ctx, inputUrl) }
-                if (result.items.size > 1) {
+                if (result.caption.isNotBlank()) {
+                    lastCaption = result.caption
+                }
+                if (result.items.size > 1 && !audioOnly) {
                     pendingCode = result.shortcode
                     pendingSourceUrl = inputUrl
                     pendingItems = result.items
@@ -453,11 +488,34 @@ private fun HomeScreen(
                 Spacer(Modifier.width(10.dp))
                 Text("Working…", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
             } else {
-                Icon(Icons.Filled.Download, contentDescription = null)
+                Icon(
+                    if (audioOnly) Icons.Filled.Audiotrack else Icons.Filled.Download,
+                    contentDescription = null
+                )
                 Spacer(Modifier.width(8.dp))
-                Text("Download", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (audioOnly) "Extract Audio (M4A)" else "Download",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
+
+        Spacer(Modifier.height(8.dp))
+
+        FilterChip(
+            selected = audioOnly,
+            onClick = { audioOnly = !audioOnly },
+            enabled = !busy,
+            leadingIcon = {
+                Icon(
+                    imageVector = if (audioOnly) Icons.Filled.Check else Icons.Filled.Audiotrack,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            label = { Text("Audio only (M4A)") }
+        )
 
         AnimatedVisibility(visible = busy) {
             Column(
@@ -565,6 +623,48 @@ private fun HomeScreen(
                         fontWeight = if (isSuccess) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (isSuccess) successColor else MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+
+        AnimatedVisibility(visible = !busy && lastCaption.isNotEmpty()) {
+            OutlinedCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 14.dp),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Caption",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(lastCaption))
+                            Toast.makeText(ctx, "Caption copied", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Icon(
+                                Icons.Filled.ContentCopy,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copy caption", fontSize = 12.sp)
+                        }
+                    }
+                    Text(
+                        text = lastCaption,
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -764,10 +864,15 @@ private fun DownloadsScreen(refreshTick: Int) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
+                                val mime = when {
+                                    item.isAudio -> "audio/*"
+                                    item.isVideo -> "video/*"
+                                    else -> "image/*"
+                                }
                                 runCatching {
                                     ctx.startActivity(
                                         Intent(Intent.ACTION_VIEW)
-                                            .setDataAndType(item.uri, if (item.isVideo) "video/*" else "image/*")
+                                            .setDataAndType(item.uri, mime)
                                             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     )
                                 }
@@ -779,12 +884,29 @@ private fun DownloadsScreen(refreshTick: Int) {
                             modifier = Modifier.padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            MediaThumb(
-                                uri = item.uri,
-                                modifier = Modifier
-                                    .size(56.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                            )
+                            if (item.isAudio) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.primaryContainer),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Audiotrack,
+                                        contentDescription = "Audio",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(28.dp)
+                                    )
+                                }
+                            } else {
+                                MediaThumb(
+                                    uri = item.uri,
+                                    modifier = Modifier
+                                        .size(56.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                            }
                             Spacer(Modifier.width(14.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(
@@ -793,10 +915,15 @@ private fun DownloadsScreen(refreshTick: Int) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                val typeLabel = when {
+                                    item.isAudio -> "Audio"
+                                    item.isVideo -> "Video"
+                                    else -> "Photo"
+                                }
                                 Text(
                                     text = "%.1f MB • %s • %s".format(
                                         item.sizeMb,
-                                        if (item.isVideo) "Video" else "Photo",
+                                        typeLabel,
                                         DateUtils.getRelativeTimeSpanString(item.date)
                                     ),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -952,7 +1079,7 @@ private fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Videos: Movies/${ReelDownloader.FOLDER}\nPhotos: Pictures/${ReelDownloader.FOLDER}",
+                    "Videos: Movies/${ReelDownloader.FOLDER}\nPhotos: Pictures/${ReelDownloader.FOLDER}\nAudio: Music/${ReelDownloader.FOLDER}",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -974,7 +1101,7 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 Text("About", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Reel Saver v2.1.0",
+                    "Reel Saver v2.2.0",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

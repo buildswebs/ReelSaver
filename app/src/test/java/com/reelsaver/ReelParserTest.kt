@@ -126,4 +126,26 @@ class ReelParserTest {
         assertEquals("https://cdn.example/reel.mp4?x=1&y=2", items[0].url)
         assertEquals("https://cdn.example/cover.jpg", items[0].thumb)
     }
+
+    @Test
+    fun parseGraphqlCaption_extractsTextAndHashtags() {
+        val json = """
+            for (;;);{"data":{"xdt_shortcode_media":{
+              "edge_media_to_caption":{"edges":[{"node":{"text":"Morning coffee #reels #vibes"}}]}
+            }}}
+        """.trimIndent()
+        assertEquals("Morning coffee #reels #vibes", ReelParser.parseGraphqlCaption(json))
+    }
+
+    @Test
+    fun parseEmbedCaption_extractsFromCaptionDiv() {
+        val html = """<div class="Caption">Nice sunset<br/>#travel &amp; #nature</div>"""
+        assertEquals("Nice sunset\n#travel & #nature", ReelParser.parseEmbedCaption(html))
+    }
+
+    @Test
+    fun parsePageCaption_stripsInstagramPrefix() {
+        val html = """<meta property="og:description" content="1,234 likes, 56 comments - user on Jan 1, 2026: &quot;Hello world #kotlin&quot;." />"""
+        assertEquals("Hello world #kotlin", ReelParser.parsePageCaption(html))
+    }
 }

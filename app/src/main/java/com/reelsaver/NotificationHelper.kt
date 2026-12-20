@@ -39,14 +39,19 @@ object NotificationHelper {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    fun notifyComplete(ctx: Context, count: Int, firstUri: Uri?, isVideo: Boolean) {
+    fun notifyComplete(ctx: Context, count: Int, firstUri: Uri?, isVideo: Boolean, isAudio: Boolean = false) {
         if (!AppStorage.getNotificationsEnabled(ctx)) return
         if (!hasPermission(ctx)) return
         ensureChannel(ctx)
 
+        val mime = when {
+            isAudio -> "audio/*"
+            isVideo -> "video/*"
+            else -> "image/*"
+        }
         val viewIntent = if (firstUri != null) {
             Intent(Intent.ACTION_VIEW)
-                .setDataAndType(firstUri, if (isVideo) "video/*" else "image/*")
+                .setDataAndType(firstUri, mime)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } else {
             Intent(ctx, MainActivity::class.java)
@@ -59,11 +64,15 @@ object NotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (count == 1) "Saved to Gallery" else "Saved $count items to Gallery"
-        val body = if (count == 1) {
-            "Tap to open your ${if (isVideo) "video" else "photo"}."
-        } else {
-            "Tap to view your saved media."
+        val title = when {
+            isAudio -> "Audio saved to Music"
+            count == 1 -> "Saved to Gallery"
+            else -> "Saved $count items to Gallery"
+        }
+        val body = when {
+            isAudio -> "Tap to play your extracted M4A audio."
+            count == 1 -> "Tap to open your ${if (isVideo) "video" else "photo"}."
+            else -> "Tap to view your saved media."
         }
 
         val notification = NotificationCompat.Builder(ctx, CHANNEL_ID)
