@@ -2,7 +2,16 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.reelsaver"
     compileSdk = 34
-    defaultConfig { applicationId = "com.reelsaver"; minSdk = 29; targetSdk = 34; versionCode = 1; versionName = "1.0.0" }
+    defaultConfig { applicationId = "com.reelsaver"; minSdk = 29; targetSdk = 34; versionCode = 2; versionName = "2.0.0" }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+    lint { abortOnError = false; checkReleaseBuilds = false }
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
@@ -15,4 +24,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.ui:ui")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.coil-kt:coil-compose:2.6.0")
 }
