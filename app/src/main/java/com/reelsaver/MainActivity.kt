@@ -133,7 +133,7 @@ private fun ReelSaverApp(
         "Home" to Icons.Filled.Home,
         "Profiles" to Icons.Filled.Person,
         "History" to Icons.Filled.History,
-        "Downloads" to Icons.Filled.Download,
+        "Saved" to Icons.Filled.Download,
         "Settings" to Icons.Filled.Settings
     )
 
@@ -1182,7 +1182,7 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 Text("About", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Reel Saver v2.4.0",
+                    "Reel Saver v2.4.1",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

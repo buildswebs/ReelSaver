@@ -2,7 +2,11 @@ package com.reelsaver
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Color as AndroidColor
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebStorage
@@ -52,6 +56,10 @@ import kotlin.random.Random
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun LoginWebView(onLoggedIn: () -> Unit, onCancel: () -> Unit) {
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var pageError by remember { mutableStateOf("") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -73,25 +81,98 @@ fun LoginWebView(onLoggedIn: () -> Unit, onCancel: () -> Unit) {
                 Text("Done")
             }
         }
-        HorizontalDivider()
+        if (loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.primary
+            )
+        } else {
+            HorizontalDivider()
+        }
+
+        if (pageError.isNotBlank()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.errorContainer
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = pageError,
+                        modifier = Modifier.weight(1f),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    TextButton(onClick = {
+                        pageError = ""
+                        webViewRef?.loadUrl("https://www.instagram.com/accounts/login/")
+                    }) {
+                        Text("Retry")
+                    }
+                }
+            }
+        }
+
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
             factory = { ctx ->
                 WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    setBackgroundColor(AndroidColor.WHITE)
+                    val cm = CookieManager.getInstance()
+                    cm.setAcceptCookie(true)
+                    cm.setAcceptThirdPartyCookies(this, true)
+
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.loadWithOverviewMode = true
+                    settings.useWideViewPort = true
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    settings.userAgentString = ProfileApi.UA
+
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            loadProgress = newProgress
+                        }
+                    }
+
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
                             view: WebView?,
                             request: WebResourceRequest?
                         ): Boolean {
-                            val uri = request?.url ?: return true
-                            if (uri.scheme != "https") return true
-                            return !ReelParser.isAllowedWebViewHost(uri.host)
+                            if (request?.isForMainFrame != true) return false
+                            val uri = request.url ?: return true
+                            val scheme = uri.scheme?.lowercase() ?: return true
+                            if (scheme != "https") return true
+                            val allowed = ReelParser.isAllowedWebViewHost(uri.host)
+                            if (!allowed) {
+                                pageError = "Blocked navigation to ${uri.host}"
+                            }
+                            return !allowed
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                pageError = "Couldn't load Instagram: ${error?.description ?: "network error"}"
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, url: String?) {
@@ -99,6 +180,7 @@ fun LoginWebView(onLoggedIn: () -> Unit, onCancel: () -> Unit) {
                             if (InstaSession.isLoggedIn()) onLoggedIn()
                         }
                     }
+                    webViewRef = this
                     loadUrl("https://www.instagram.com/accounts/login/")
                 }
             }

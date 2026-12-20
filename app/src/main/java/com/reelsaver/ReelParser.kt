@@ -34,7 +34,9 @@ object ReelParser {
         "facebook.com",
         "www.facebook.com",
         "m.facebook.com",
-        "accounts.google.com"
+        "accounts.google.com",
+        "accountscenter.instagram.com",
+        "accountscenter.facebook.com"
     )
 
     private const val MAX_INPUT_LENGTH = 4096
