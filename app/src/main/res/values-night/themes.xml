@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.ReelSaver" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF111114</item>
+        <item name="android:navigationBarColor">#FF111114</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

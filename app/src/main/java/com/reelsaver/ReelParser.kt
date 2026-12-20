@@ -1,0 +1,295 @@
+package com.reelsaver
+
+import org.json.JSONObject
+import org.json.JSONTokener
+
+/**
+ * Pure Kotlin/JVM parsing utilities for Instagram links, embed pages, and JSON payloads.
+ * Keeping this free of Android framework classes allows fast local unit testing.
+ */
+object ReelParser {
+
+    private val URL_REGEX = Regex("""https?://[^\s"'<>]+""")
+    private val SHORTCODE_REGEX = Regex(
+        """(?:instagram\.com|instagr\.am)/(?:[^/?#]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SHARE_REGEX = Regex(
+        """(?:instagram\.com|instagr\.am)/share/(?:reel|reels|p|r|video/)?[A-Za-z0-9_-]+""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TRACKING_PARAMS = setOf(
+        "igsh", "igshid", "evlk", "fqnt", "utm_source", "utm_medium",
+        "utm_campaign", "utm_term", "utm_content", "si", "fbclid", "img_index"
+    )
+
+    /** Extracts the first HTTP(S) URL from arbitrary shared text (or returns trimmed input). */
+    fun extractUrl(text: String): String {
+        val raw = URL_REGEX.find(text)?.value ?: text.trim()
+        return raw.trimEnd('.', ',', ')', ']', ';', '"', '\'')
+    }
+
+    /** Returns true if the URL looks like a supported Instagram/instagr.am link. */
+    fun isInstagramUrl(link: String): Boolean {
+        val lower = link.lowercase()
+        return lower.contains("instagram.com") || lower.contains("instagr.am")
+    }
+
+    /** Returns true if the URL is a short/share link that needs HTTP redirect resolution first. */
+    fun needsRedirectResolution(link: String): Boolean {
+        val lower = link.lowercase()
+        return lower.contains("instagr.am/") || SHARE_REGEX.containsMatchIn(lower)
+    }
+
+    /** Extracts the post/reel shortcode from standard Instagram URLs. */
+    fun extractShortcode(link: String): String? =
+        SHORTCODE_REGEX.find(link)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+
+    /** Strips known tracking query parameters while keeping the URL clean. */
+    fun stripTrackingParams(rawUrl: String): String {
+        val hashIndex = rawUrl.indexOf('#')
+        val withoutHash = if (hashIndex >= 0) rawUrl.substring(0, hashIndex) else rawUrl
+        val qIndex = withoutHash.indexOf('?')
+        if (qIndex < 0) return withoutHash
+        val base = withoutHash.substring(0, qIndex)
+        val query = withoutHash.substring(qIndex + 1)
+        val kept = query.split('&')
+            .filter { it.isNotBlank() }
+            .filter { part ->
+                val key = part.substringBefore('=').lowercase()
+                key !in TRACKING_PARAMS
+            }
+        return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+    }
+
+    /** Unescapes JSON/HTML-escaped URLs commonly found inside Instagram scripts and meta tags. */
+    fun cleanMediaUrl(raw: String): String {
+        return raw
+            .replace("\\u0026", "&")
+            .replace("\\u0025", "%")
+            .replace("\\u003d", "=")
+            .replace("\\u002F", "/")
+            .replace("\\u002f", "/")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+            .replace("&#x2F;", "/")
+            .replace("&#47;", "/")
+            .replace("\\", "")
+            .trim()
+    }
+
+    private fun JSONObject.str(k: String): String =
+        if (isNull(k)) "" else optString(k, "").trim()
+
+    /**
+     * Parses a GraphQL or v1 API media node into a list of [Media] items.
+     * Supports single videos, single photos, carousels (`edge_sidecar_to_children` / `carousel_media`),
+     * and quality variants (`video_versions`, `image_versions2`).
+     */
+    fun parseMediaNode(n: JSONObject): List<Media> {
+        // 1. GraphQL carousel
+        val sidecar = n.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+        if (sidecar != null && sidecar.length() > 0) {
+            val out = mutableListOf<Media>()
+            for (i in 0 until sidecar.length()) {
+                val child = sidecar.optJSONObject(i)?.optJSONObject("node") ?: continue
+                out += parseMediaNode(child)
+            }
+            if (out.isNotEmpty()) return out
+        }
+
+        // 2. REST/web_info carousel
+        val carousel = n.optJSONArray("carousel_media")
+        if (carousel != null && carousel.length() > 0) {
+            val out = mutableListOf<Media>()
+            for (i in 0 until carousel.length()) {
+                val child = carousel.optJSONObject(i) ?: continue
+                out += parseMediaNode(child)
+            }
+            if (out.isNotEmpty()) return out
+        }
+
+        // Thumbnail / image candidates
+        val imageOptions = mutableListOf<MediaOption>()
+        val displayUrl = n.str("display_url").takeIf { it.isNotBlank() }?.let(::cleanMediaUrl) ?: ""
+        val imageCandidates = n.optJSONObject("image_versions2")?.optJSONArray("candidates")
+        if (imageCandidates != null) {
+            for (i in 0 until imageCandidates.length()) {
+                val c = imageCandidates.optJSONObject(i) ?: continue
+                val url = cleanMediaUrl(c.str("url"))
+                if (url.startsWith("http")) {
+                    val w = c.optInt("width", 0)
+                    val h = c.optInt("height", 0)
+                    imageOptions += MediaOption(
+                        url = url,
+                        label = if (w > 0 && h > 0) "${w}x$h" else "Image ${i + 1}",
+                        width = w,
+                        height = h,
+                        isVideo = false
+                    )
+                }
+            }
+        }
+        val bestThumb = displayUrl.ifBlank {
+            imageOptions.maxByOrNull { it.width * it.height }?.url ?: ""
+        }
+
+        // Video candidates
+        val videoOptions = mutableListOf<MediaOption>()
+        val directVideo = n.str("video_url").takeIf { it.isNotBlank() }?.let(::cleanMediaUrl) ?: ""
+        if (directVideo.startsWith("http")) {
+            val dims = n.optJSONObject("dimensions")
+            val w = dims?.optInt("width", 0) ?: 0
+            val h = dims?.optInt("height", 0) ?: 0
+            videoOptions += MediaOption(
+                url = directVideo,
+                label = if (w > 0 && h > 0) "${w}x$h" else "Default",
+                width = w,
+                height = h,
+                isVideo = true
+            )
+        }
+
+        val videoVersions = n.optJSONArray("video_versions")
+        if (videoVersions != null) {
+            for (i in 0 until videoVersions.length()) {
+                val v = videoVersions.optJSONObject(i) ?: continue
+                val url = cleanMediaUrl(v.str("url"))
+                if (url.startsWith("http") && videoOptions.none { it.url == url }) {
+                    val w = v.optInt("width", 0)
+                    val h = v.optInt("height", 0)
+                    videoOptions += MediaOption(
+                        url = url,
+                        label = if (w > 0 && h > 0) "${w}x$h" else "Quality ${i + 1}",
+                        width = w,
+                        height = h,
+                        isVideo = true
+                    )
+                }
+            }
+        }
+
+        if (videoOptions.isNotEmpty()) {
+            val bestVideo = videoOptions.maxByOrNull { it.width * it.height } ?: videoOptions.first()
+            return listOf(Media(bestVideo.url, true, bestThumb, videoOptions))
+        }
+
+        if (imageOptions.isNotEmpty()) {
+            val bestImage = imageOptions.maxByOrNull { it.width * it.height } ?: imageOptions.first()
+            return listOf(Media(bestImage.url, false, bestThumb.ifBlank { bestImage.url }, imageOptions))
+        }
+
+        if (displayUrl.startsWith("http")) {
+            return listOf(Media(displayUrl, false, displayUrl))
+        }
+
+        return emptyList()
+    }
+
+    /** Parses a GraphQL JSON response (after stripping any `for (;;);` prefix). */
+    fun parseGraphqlResponse(rawBody: String): List<Media> {
+        val cleaned = rawBody.trim().removePrefix("for (;;);").trim()
+        val root = JSONObject(cleaned)
+        val data = root.optJSONObject("data") ?: return emptyList()
+        val node = data.optJSONObject("xdt_shortcode_media")
+            ?: data.optJSONObject("shortcode_media")
+            ?: return emptyList()
+        return parseMediaNode(node)
+    }
+
+    /** Parses an Instagram embed HTML page for media using multiple patterns. */
+    fun parseEmbedHtml(html: String): List<Media> {
+        // 1. contextJSON blob (carousels, videos, high-res photos)
+        Regex("\"contextJSON\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"").find(html)?.let { m ->
+            runCatching {
+                val decoded = JSONTokener("\"" + m.groupValues[1] + "\"").nextValue() as String
+                val json = JSONObject(decoded)
+                val node = json.optJSONObject("gql_data")?.optJSONObject("shortcode_media")
+                    ?: json.optJSONObject("gql_data")?.optJSONObject("xdt_shortcode_media")
+                    ?: json.optJSONObject("shortcode_media")
+                if (node != null) {
+                    val items = parseMediaNode(node)
+                    if (items.isNotEmpty()) return items
+                }
+            }
+        }
+
+        // 2. Escaped video_url inside inline script
+        Regex("video_url\\\\*\"\\s*:\\s*\\\\*\"(https:[^\"]+?)\\\\*\"").find(html)?.let { m ->
+            val videoUrl = cleanMediaUrl(m.groupValues[1])
+            if (videoUrl.startsWith("http")) {
+                val thumb = Regex("display_url\\\\*\"\\s*:\\s*\\\\*\"(https:[^\"]+?)\\\\*\"").find(html)
+                    ?.groupValues?.getOrNull(1)?.let(::cleanMediaUrl) ?: ""
+                return listOf(Media(videoUrl, true, thumb))
+            }
+        }
+
+        // 3. video_versions JSON array embedded inside scripts
+        Regex("\"video_versions\"\\s*:\\s*(\\[.*?\\])").find(html)?.let { m ->
+            runCatching {
+                val temp = JSONObject("{\"video_versions\":${m.groupValues[1]}}")
+                val items = parseMediaNode(temp)
+                if (items.isNotEmpty()) return items
+            }
+        }
+
+        // 4. <video src="..."> tag
+        Regex("""<video[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)?.let { m ->
+            val url = cleanMediaUrl(m.groupValues[1])
+            if (url.startsWith("http")) return listOf(Media(url, true, ""))
+        }
+
+        // 5. EmbeddedMediaImage photo fallback
+        Regex("class=\"EmbeddedMediaImage\"[^>]*src=\"([^\"]+)\"").find(html)?.let { m ->
+            val url = cleanMediaUrl(m.groupValues[1])
+            if (url.startsWith("http")) return listOf(Media(url, false, url))
+        }
+
+        return emptyList()
+    }
+
+    /** Parses standard web page HTML for og:video, og:image, or embedded JSON media blobs. */
+    fun parsePageHtml(html: String): List<Media> {
+        // 1. Meta og:video / og:video:secure_url
+        val ogVideo = Regex(
+            """<meta[^>]+(?:property|name)=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.let(::cleanMediaUrl)
+
+        val ogImage = Regex(
+            """<meta[^>]+(?:property|name)=["']og:image["'][^>]+content=["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.let(::cleanMediaUrl) ?: ""
+
+        if (!ogVideo.isNullOrBlank() && ogVideo.startsWith("http")) {
+            return listOf(Media(ogVideo, true, ogImage))
+        }
+
+        // 2. Embedded script JSON containing xdt_shortcode_media or video_url
+        Regex("video_url\\\\*\"\\s*:\\s*\\\\*\"(https:[^\"]+?)\\\\*\"").find(html)?.let { m ->
+            val v = cleanMediaUrl(m.groupValues[1])
+            if (v.startsWith("http")) return listOf(Media(v, true, ogImage))
+        }
+
+        // 3. Reversed attribute order meta tag: content="..." property="og:video"
+        val ogVideoRev = Regex(
+            """<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:video(?::secure_url)?["']""",
+            RegexOption.IGNORE_CASE
+        ).find(html)?.groupValues?.getOrNull(1)?.let(::cleanMediaUrl)
+        if (!ogVideoRev.isNullOrBlank() && ogVideoRev.startsWith("http")) {
+            return listOf(Media(ogVideoRev, true, ogImage))
+        }
+
+        return emptyList()
+    }
+
+    /** Extracts a CSRF token from cookie headers or HTML if present. */
+    fun extractCsrfToken(html: String): String? =
+        Regex("\"csrf_token\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+
+    /** Extracts the LSD token used by Instagram's web GraphQL API if present in HTML. */
+    fun extractLsdToken(html: String): String? =
+        Regex("\"LSD\"\\s*,\\s*\\[\\]\\s*,\\s*\\{\\s*\"token\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("\"lsd\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.getOrNull(1)
+}

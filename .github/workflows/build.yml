@@ -15,7 +15,8 @@ jobs:
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.7 }
-      - run: gradle assembleRelease
+      - name: Run unit tests and build release APK
+        run: gradle testDebugUnitTest assembleRelease
       - run: cp app/build/outputs/apk/release/app-release.apk ReelSaver.apk
       - uses: actions/upload-artifact@v4
         with: { name: ReelSaver-apk, path: ReelSaver.apk }
