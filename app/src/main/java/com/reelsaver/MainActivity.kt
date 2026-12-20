@@ -116,6 +116,7 @@ private fun ReelSaverApp(
 
     val navItems = listOf(
         "Home" to Icons.Filled.Home,
+        "Profiles" to Icons.Filled.Person,
         "History" to Icons.Filled.History,
         "Downloads" to Icons.Filled.Download,
         "Settings" to Icons.Filled.Settings
@@ -160,14 +161,15 @@ private fun ReelSaverApp(
                     onIncomingConsumed = { pendingLink = "" },
                     onSaved = { refreshTick++ }
                 )
-                1 -> HistoryScreen(
+                1 -> ProfileScreen(onSaved = { refreshTick++ })
+                2 -> HistoryScreen(
                     refreshTick = refreshTick,
                     onRedownload = { url ->
                         pendingLink = url
                         tab = 0
                     }
                 )
-                2 -> DownloadsScreen(refreshTick = refreshTick)
+                3 -> DownloadsScreen(refreshTick = refreshTick)
                 else -> SettingsScreen(
                     refreshTick = refreshTick,
                     themeMode = themeMode,
@@ -1101,7 +1103,7 @@ private fun SettingsScreen(
                 Spacer(Modifier.height(12.dp))
                 Text("About", fontWeight = FontWeight.SemiBold)
                 Text(
-                    "Reel Saver v2.2.0",
+                    "Reel Saver v2.3.0",
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
